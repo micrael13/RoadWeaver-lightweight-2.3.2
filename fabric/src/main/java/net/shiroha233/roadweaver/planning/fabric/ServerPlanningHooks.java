@@ -1,0 +1,99 @@
+/* 文件职责：注册 Fabric 服务端生命周期与 Tick 钩子。 */
+package net.shiroha233.roadweaver.planning.fabric;
+
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerChunkEvents;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerWorldEvents;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.level.Level;
+import net.shiroha233.roadweaver.config.structure.StructureDiscoveryService;
+import net.shiroha233.roadweaver.worldgen.road.RoadRetrofitService;
+import net.shiroha233.roadweaver.worldgen.road.decoration.text.SignTextService;
+import net.shiroha233.roadweaver.generation.IdleRoadGenerationService;
+import net.shiroha233.roadweaver.generation.InitialGenManager;
+import net.shiroha233.roadweaver.generation.RoadGenerationService;
+import net.shiroha233.roadweaver.planning.RoadPlanningService;
+import net.shiroha233.roadweaver.lifecycle.CacheManager;
+import net.shiroha233.roadweaver.runtime.ThreadPoolManager;
+
+/**
+ * Fabric 服务端规划钩子
+ */
+public final class ServerPlanningHooks {
+    private ServerPlanningHooks() {}
+
+    private static int tick;
+
+    public static void register() {
+        ServerLifecycleEvents.SERVER_STARTED.register(server -> {
+            CacheManager.onServerStarted();
+            ThreadPoolManager.onServerStarted(server);
+            IdleRoadGenerationService.onServerStarted();
+            
+            ServerLevel level = server.getLevel(net.minecraft.world.level.Level.OVERWORLD);
+            if (level == null) return;
+
+            RoadRetrofitService.init(level, InitialGenManager.shouldRunInitialGeneration(level));
+            StructureDiscoveryService.discoverFromLevel(level);
+
+            boolean dedicated = server.isDedicatedServer();
+            if (dedicated) {
+                RoadGenerationService.onServerStarted();
+                if (InitialGenManager.shouldRunInitialGeneration(level)) {
+                    RoadPlanningService.initialPlanAsync(level);
+                }
+                return;
+            }
+            
+            if (InitialGenManager.shouldRunInitialGeneration(level)) {
+                RoadGenerationService.onServerStarted();
+                if (InitialGenManager.BACKGROUND_INITIAL) {
+                    InitialGenManager.beginBackground(level);
+                } else {
+                    InitialGenManager.begin(level);
+                    InitialGenManager.blockUntilDone(level);
+                }
+            } else {
+                RoadGenerationService.onServerStarted();
+            }
+        });
+
+        ServerChunkEvents.CHUNK_LOAD.register((level, chunk) -> {
+            SignTextService.onChunkReady(level, chunk.getPos());
+            RoadRetrofitService.onChunkLoaded(level, chunk.getPos());
+        });
+
+        ServerTickEvents.END_SERVER_TICK.register(server -> {
+            if ((tick++ % 20) == 0) {
+                for (ServerPlayer p : server.getPlayerList().getPlayers()) {
+                    if (Level.OVERWORLD.equals(p.serverLevel().dimension())) {
+                        SignTextService.onChunkReady(p.serverLevel(), p.chunkPosition());
+                        RoadPlanningService.planAroundPlayer(p);
+                        IdleRoadGenerationService.tickPlayer(p);
+                    }
+                }
+            }
+
+            ServerLevel level = server.getLevel(Level.OVERWORLD);
+            if (level != null) {
+                IdleRoadGenerationService.tick(level);
+                RoadGenerationService.tick(level);
+                SignTextService.tick(level);
+                RoadRetrofitService.tick(level);
+            }
+        });
+
+        ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
+            ThreadPoolManager.onServerStopping();
+            RoadGenerationService.onServerStopping();
+            RoadRetrofitService.onServerStopping(server.getLevel(Level.OVERWORLD));
+            RoadPlanningService.resetAll();
+            CacheManager.onServerStopping(server.getAllLevels());
+            SignTextService.clearPending();
+        });
+
+        ServerWorldEvents.UNLOAD.register((server, level) -> CacheManager.onDimensionUnload(level));
+    }
+}
